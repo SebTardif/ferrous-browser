@@ -176,9 +176,10 @@ impl Browser {
                 .stderr(Stdio::piped())
                 .stdout(Stdio::null())
                 .stdin(Stdio::null())
-                // We manage Chrome's lifetime via SIGTERM in Drop, matching
-                // the prior behavior, so don't let tokio kill it on drop.
-                .kill_on_drop(false)
+                // Let tokio kill Chrome on drop so the process is cleaned up
+                // even if launch_chrome fails after spawning (before a
+                // Browser instance is created to handle Drop).
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| {
                     BrowserError::BrowserNotLaunched(format!(
@@ -323,41 +324,48 @@ impl Browser {
             .to_string();
 
         // Wait for the automatic Target.attachedToTarget event for this targetId
+        const ATTACH_TIMEOUT_SECS: u64 = 30;
         let target_id_for_span = target_id.clone();
-        let session_id = async {
-            loop {
-                match event_rx.recv().await {
-                    Ok(msg) if msg.method.as_deref() == Some("Target.attachedToTarget") => {
-                        if let Some(params) = msg.params {
-                            let msg_target_id = params
-                                .get("targetInfo")
-                                .and_then(|t| t.get("targetId"))
-                                .and_then(|t| t.as_str());
-                            if msg_target_id == Some(&target_id) {
-                                if let Some(sess_id) =
-                                    params.get("sessionId").and_then(|s| s.as_str())
-                                {
-                                    return Ok::<String, BrowserError>(sess_id.to_string());
+        let session_id = tokio::time::timeout(
+            Duration::from_secs(ATTACH_TIMEOUT_SECS),
+            async {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(msg) if msg.method.as_deref() == Some("Target.attachedToTarget") => {
+                            if let Some(params) = msg.params {
+                                let msg_target_id = params
+                                    .get("targetInfo")
+                                    .and_then(|t| t.get("targetId"))
+                                    .and_then(|t| t.as_str());
+                                if msg_target_id == Some(&target_id) {
+                                    if let Some(sess_id) =
+                                        params.get("sessionId").and_then(|s| s.as_str())
+                                    {
+                                        return Ok::<String, BrowserError>(sess_id.to_string());
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(_) => {} // ignore other events
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => {
-                        return Err(BrowserError::invalid_response(
-                            "new_page()",
-                            "event channel closed before Target.attachedToTarget",
-                        ));
+                        Ok(_) => {} // ignore other events
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => {
+                            return Err(BrowserError::invalid_response(
+                                "new_page()",
+                                "event channel closed before Target.attachedToTarget",
+                            ));
+                        }
                     }
                 }
             }
-        }
-        .instrument(tracing::info_span!(
-            "await_attachedToTarget",
-            target_id = %target_id_for_span
-        ))
-        .await?;
+            .instrument(tracing::info_span!(
+                "await_attachedToTarget",
+                target_id = %target_id_for_span
+            )),
+        )
+        .await
+        .map_err(|_| {
+            BrowserError::timeout("waiting for Target.attachedToTarget", ATTACH_TIMEOUT_SECS)
+        })??;
 
         let page = Page::new(target_id, session_id, self.cdp.clone());
         self.pages.write().await.push(page.clone());
